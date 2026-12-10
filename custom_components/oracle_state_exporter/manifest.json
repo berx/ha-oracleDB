@@ -1,0 +1,12 @@
+{
+  "domain": "oracle_state_exporter",
+  "name": "Oracle State Exporter",
+  "codeowners": ["@berx"],
+  "config_flow": true,
+  "documentation": "https://github.com/berx/ha-oracleDB/blob/main/README.md",
+  "integration_type": "service",
+  "iot_class": "cloud_push",
+  "issue_tracker": "https://github.com/berx/ha-oracleDB/issues",
+  "requirements": ["oracledb==26.2.0"],
+  "version": "0.1.0"
+}

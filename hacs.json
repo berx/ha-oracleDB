@@ -1,0 +1,5 @@
+{
+  "name": "Oracle State Exporter",
+  "homeassistant": "2026.12.0",
+  "render_readme": true
+}

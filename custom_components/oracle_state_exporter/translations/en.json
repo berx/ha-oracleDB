@@ -1,0 +1,30 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Oracle Database",
+        "description": "Use a dedicated Oracle schema user. For Autonomous Database, choose TLS or wallet based mTLS. The connection is checked before the exporter is configured. Include and exclude patterns are optional; an empty include list exports every entity.",
+        "data": {
+          "dsn": "Oracle connect string or wallet service alias",
+          "username": "Database username",
+          "password": "Database password",
+          "connection_mode": "Connection security",
+          "wallet_location": "Wallet directory on the Home Assistant host",
+          "wallet_password": "Wallet password (if required)",
+          "include": "Include entity patterns (comma separated)",
+          "exclude": "Exclude entity patterns (comma separated)",
+          "attribute_policy": "Attribute export policy"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect. Check the DSN, TLS or wallet settings, database ACL, and network access.",
+      "invalid_auth": "The database rejected the username or password.",
+      "schema_not_ready": "The HA_STATE_EVENT table is missing or is not accessible. Provision it with the SQL scripts before adding this integration.",
+      "required": "A wallet directory is required for mTLS."
+    },
+    "abort": {
+      "already_configured": "This Oracle destination is already configured."
+    }
+  }
+}
