@@ -28,10 +28,12 @@ from .const import (
     CONF_ATTRIBUTE_POLICY,
     CONF_EXCLUDE,
     CONF_INCLUDE,
+    DATABASE_SCHEMA_VERSION,
     DIAGNOSTICS_SAVE_INTERVAL_SECONDS,
     DIAGNOSTICS_STORAGE_VERSION,
     DOMAIN,
     FLUSH_INTERVAL_SECONDS,
+    INTEGRATION_VERSION,
     MAX_ATTRIBUTE_BYTES,
     MAX_BATCH_SIZE,
     MAX_QUEUED_EVENTS,
@@ -320,7 +322,11 @@ class OracleStateExporter:
         )
         self._writer_task = self.hass.async_create_task(self._async_write_loop())
         self._schedule_save_stats()
-        _LOGGER.debug("Oracle state exporter started")
+        _LOGGER.info(
+            "Oracle State Exporter version %s (database schema %s) started",
+            INTEGRATION_VERSION,
+            DATABASE_SCHEMA_VERSION,
+        )
 
     async def async_stop(self) -> None:
         """Remove the listener and cancel the writer without blocking the loop."""

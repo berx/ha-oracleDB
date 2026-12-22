@@ -8,6 +8,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from .const import (
+    DATABASE_SCHEMA_VERSION,
     CONF_ATTRIBUTE_POLICY,
     CONF_CONNECTION_MODE,
     CONF_DSN,
@@ -17,6 +18,7 @@ from .const import (
     CONF_USERNAME,
     CONF_WALLET_LOCATION,
     CONF_WALLET_PASSWORD,
+    INTEGRATION_VERSION,
 )
 from .exporter import OracleStateExporter, _patterns
 
@@ -29,6 +31,8 @@ async def async_get_config_entry_diagnostics(
     exporter: OracleStateExporter | None = getattr(entry, "runtime_data", None)
 
     return {
+        "integration_version": INTEGRATION_VERSION,
+        "expected_database_schema_version": DATABASE_SCHEMA_VERSION,
         "settings": {
             "connection_mode": config.get(CONF_CONNECTION_MODE),
             "dsn_configured": bool(config.get(CONF_DSN)),

@@ -20,7 +20,7 @@
     "error": {
       "cannot_connect": "Could not connect. Check the DSN, TLS or wallet settings, database ACL, and network access.",
       "invalid_auth": "The database rejected the username or password.",
-      "schema_not_ready": "The HA_STATE_EVENT table is missing or is not accessible. Provision it with the SQL scripts before adding this integration.",
+      "schema_not_ready": "The HA_STATE_EVENT view is missing or is not accessible. Provision it with the SQL scripts before adding this integration.",
       "required": "A wallet directory is required for mTLS."
     },
     "abort": {

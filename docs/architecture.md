@@ -1,6 +1,6 @@
 # Architecture and decisions
 
-Status: v1 design for source development; no Oracle database or production Home Assistant changes have been made.
+Status: v1 source design. The user-provisioned Oracle schema has the internal-table/public-view layout and no event rows; the production Home Assistant Green has not been changed.
 
 ## Scope and boundaries
 
@@ -12,12 +12,12 @@ Status: v1 design for source development; no Oracle database or production Home 
 
 ## Runtime shape
 
-1. A UI config flow stores the DSN, dedicated database username/password, connection mode, optional wallet directory/password, include/exclude filters, and attribute policy in a Home Assistant config entry. It checks connectivity and confirms `HA_STATE_EVENT` is accessible using Home Assistant's executor; database calls never run on the event loop.
+1. A UI config flow stores the DSN, dedicated database username/password, connection mode, optional wallet directory/password, include/exclude filters, and attribute policy in a Home Assistant config entry. It checks connectivity and confirms the public `HA_STATE_EVENT` view is accessible using Home Assistant's executor; database calls never run on the event loop.
 2. On entry setup, register one listener for `state_changed`. An empty include list means all entities. Excludes take precedence. No past events are fetched.
 3. Convert each accepted event to a small immutable row: UUID event key, event time converted to UTC, entity ID, old/new state, optional parsed numeric state, filtered attributes, and an attribute truncation marker.
 4. Put rows into a bounded in-memory queue. The event listener never waits for Oracle. When full, discard the oldest queued row to make room for the newest event and log a rate-limited warning with the drop count.
 5. A single background task drains bounded batches. It calls synchronous `python-oracledb` work through Home Assistant's executor, uses a short connection timeout and call timeout, and commits each batch.
-6. Write with `MERGE` keyed by the generated event UUID. If a commit succeeds but its acknowledgement is lost, retrying that same in-memory batch does not add duplicate rows.
+6. Write with `MERGE` into the public `HA_STATE_EVENT` view, keyed by the generated event UUID. The SQL source contains only the event ID; CLOB state binds are supplied directly in the insert branch. This avoids Oracle's `ORA-22849` error when a CLOB is projected by the `MERGE` source query. If a commit succeeds but its acknowledgement is lost, retrying that same in-memory batch does not add duplicate rows.
 7. Retry a failed batch a bounded number of times with backoff. After the retry budget, discard it and log the number of lost rows plus a safe Oracle error code where available. Never log the DSN, credentials, wallet paths/content, state values, or attributes.
 8. Unload removes the event listener and stops the writer. There is no durable queue: queued or in-flight rows can be lost during shutdown or a longer outage, and the logs must make those gaps visible.
 
@@ -33,7 +33,9 @@ Entity state values themselves can also expose private data (for example, presen
 
 ## Oracle schema
 
-One append-oriented table, `HA_STATE_EVENT`, owned by the dedicated exporter account:
+The outward database contract is the `HA_STATE_EVENT` view. The initial storage implementation is an append-oriented `HA_STATE_EVENT_INTERNAL` table with an entity/time index. The integration and setup check refer only to the view; table and index names stay out of runtime SQL. The view owner owns both objects in this first single-schema deployment, so this is an application contract boundary rather than a database-user security boundary.
+
+The view exposes the current relational contract:
 
 | Column | Type | Purpose |
 | --- | --- | --- |
@@ -46,7 +48,11 @@ One append-oriented table, `HA_STATE_EVENT`, owned by the dedicated exporter acc
 | `ATTRIBUTES` | native `JSON` | Filtered new-state attributes |
 | `ATTRIBUTES_TRUNCATED` | `NUMBER(1)` | `1` when attribute values or structure were clipped or replaced to respect serialization limits |
 
-An index on `(ENTITY_ID, EVENT_TIME)` supports the expected entity history query. Do not add a universal partitioning scheme at v1: the Always Free storage budget is small, table sizes are not yet measured, and partitioning availability/benefit must be checked for the chosen Autonomous workload and entitlement before it becomes a dependency.
+The initial `HA_STATE_EVENT` view selects these columns directly from `HA_STATE_EVENT_INTERNAL`. Oracle marks all eight columns insertable through this view. The exporter uses the public view for both connectivity checks and writes. The table can later be replaced by another backing table layout or supporting objects while preserving this view contract.
+
+The release marker is separate from the event schema. `HA_ORACLE_EXPORT_STATUS_INTERNAL` stores the integration release (`0.1.0`), database schema version (`1`), provisioning status, and update time. SQL users inspect it through the `HA_ORACLE_EXPORT_STATUS` view. The Home Assistant integration version is also included in its downloadable diagnostics and startup log. Update the status row as part of a future release's database migration or release procedure; increment `SCHEMA_VERSION` only when database objects or their contract change.
+
+Oracle supports `MERGE` into an updatable view. The initial failure was caused by selecting CLOB values in the `USING` source projection, which produced `ORA-22849` on the live 26ai database. The revised statement selects only the event ID and supplies CLOB binds in the insert values. A rollback-only live SQL check confirmed this form works through the view and left no smoke-test row. A future JSON-relational duality view has a different document interface and may not support this same `MERGE` shape; validate that write path and adjust the adapter when choosing that design. Do not add a universal partitioning scheme at v1: the Always Free storage budget is small, table sizes are not yet measured, and partitioning availability/benefit must be checked for the chosen Autonomous workload and entitlement before it becomes a dependency.
 
 The native JSON type is appropriate for the chosen 26ai target and is directly bindable by `python-oracledb`. It keeps common fields relational and lets later SQL analysis inspect optional attributes. It requires Oracle 21c or later; 26ai satisfies that. If an older on-premises database (for example, 19c) becomes a deployment target, evaluate a `CLOB IS JSON` compatibility schema then instead of silently assuming native JSON is available.
 
@@ -71,11 +77,11 @@ ORDER BY event_time;
 
 ## Shared database and least privilege
 
-The Home Assistant integration must never use `ADMIN`. Create a dedicated schema user, for example `HA_ORACLE_EXPORT`, with a strong unique password. Grant `CREATE SESSION` and temporarily `CREATE TABLE` while provisioning its own table and index. The checked Autonomous Database allowed the table owner to create the index without a separate `CREATE INDEX` system privilege. After setup, revoke `CREATE TABLE`; ownership still lets the account insert into its table. `CREATE VIEW` is not needed by the exporter. Do not grant roles such as `DBA`, `RESOURCE`, or broad `UNLIMITED TABLESPACE` to the exporter.
+The Home Assistant integration must never use `ADMIN`. Create a dedicated schema user, for example `HA_ORACLE_EXPORT`, with a strong unique password. Grant `CREATE SESSION`, `CREATE TABLE`, and `CREATE VIEW` temporarily while provisioning the internal table, index, and public view. After setup, revoke `CREATE TABLE` and `CREATE VIEW`; ownership still lets the account write through its view. Do not grant roles such as `DBA`, `RESOURCE`, or broad `UNLIMITED TABLESPACE` to the exporter.
 
 Set a deliberate storage quota on the exporter schema so its event history cannot consume the entire shared Always Free database. A 1 GiB quota is a conservative starting cap, not a required value; choose the cap after considering your other playgrounds. Quota exhaustion stops new exports and creates visible gaps rather than consuming the rest of the database. Keep other experiments in their own schemas too.
 
-The user and table creation are a manual one-time web-console/SQL worksheet step, to be prepared when the account is ready. The v1 integration does not run DDL, create users, or alter database privileges. If a separate playground or analysis user later needs read access to these events, grant that user `SELECT` on this one table explicitly; the exporter itself needs no read grant beyond being its owner.
+The user and object creation are a manual one-time web-console/SQL worksheet step. The v1 integration does not run DDL, create users, or alter database privileges. If a separate playground or analysis user later needs read access to these events, grant that user `SELECT` on the public view explicitly. For a strict database privilege boundary where the application login cannot address the backing table directly, use separate storage-owner, view-owner, and runtime-login schemas; that needs extra user provisioning and grants beyond this initial single-schema setup.
 
 ## Autonomous tier, connection, and resource limits
 

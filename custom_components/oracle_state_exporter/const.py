@@ -3,6 +3,8 @@
 from typing import Final
 
 DOMAIN: Final = "oracle_state_exporter"
+INTEGRATION_VERSION: Final = "0.1.0"
+DATABASE_SCHEMA_VERSION: Final = 1
 
 CONF_DSN: Final = "dsn"
 CONF_USERNAME: Final = "username"
@@ -36,4 +38,4 @@ CALL_TIMEOUT_MS: Final = 10_000
 DIAGNOSTICS_STORAGE_VERSION: Final = 1
 DIAGNOSTICS_SAVE_INTERVAL_SECONDS: Final = 15
 
-EVENT_TABLE: Final = "HA_STATE_EVENT"
+EVENT_VIEW: Final = "HA_STATE_EVENT"

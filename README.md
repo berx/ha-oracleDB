@@ -1,6 +1,8 @@
 # Oracle State Exporter for Home Assistant
 
-Export Home Assistant entity state changes to an Oracle database for long-term storage and analysis. Home Assistant Recorder continues using its existing database; this integration writes to a separate Oracle table.
+Current version: **0.1.0** · [Changelog](CHANGELOG.md)
+
+Export Home Assistant entity state changes to an Oracle database for long-term storage and analysis. Home Assistant Recorder continues using its existing database; this integration writes through a separate Oracle view.
 
 ## What it does
 
@@ -15,7 +17,7 @@ The default attribute policy exports only common measurement metadata (`unit_of_
 
 - Home Assistant 2026.12 or newer.
 - An Oracle AI Database 26ai Autonomous Database using the **Transaction Processing** workload.
-- A dedicated Oracle schema user and the `HA_STATE_EVENT` table. Do not use the `ADMIN` account for the integration.
+- A dedicated Oracle schema user and the `HA_STATE_EVENT` view. Do not use the `ADMIN` account for the integration.
 - Network access from Home Assistant to Oracle using TLS or wallet-based mTLS.
 
 ## Install
@@ -33,10 +35,19 @@ If the repository becomes public and is published through the Marketplace, insta
 Create a dedicated database user such as `HA_ORACLE_EXPORT` in the Autonomous Database **Database Users** page, with a strong unique password and a deliberate storage quota. Then:
 
 1. Run [`oracle/01_grant_exporter_privileges.sql`](oracle/01_grant_exporter_privileges.sql) as `ADMIN`.
-2. Sign in as `HA_ORACLE_EXPORT` and run [`oracle/02_create_state_table.sql`](oracle/02_create_state_table.sql).
+2. Sign in as `HA_ORACLE_EXPORT` and run [`oracle/02_create_state_table.sql`](oracle/02_create_state_table.sql). It creates the internal event and status tables and the public views.
 3. Reconnect as `ADMIN` and run [`oracle/03_revoke_table_creation.sql`](oracle/03_revoke_table_creation.sql).
 
-The integration account needs only `CREATE SESSION` and access to its own table after setup. Keep other database playgrounds in separate schemas. The exporter does not create database users or tables. If you separately granted `CREATE VIEW`, revoke it too; it is not needed by the exporter.
+To inspect the Oracle-side release and schema state, query:
+
+```sql
+SELECT integration_version, schema_version, status, updated_at
+FROM HA_ORACLE_EXPORT_STATUS;
+```
+
+For a database where the state-event table and view were already created, run [`oracle/05_register_version.sql`](oracle/05_register_version.sql) once as `HA_ORACLE_EXPORT` to add this status view.
+
+The integration account needs only `CREATE SESSION` after setup. Keep other database playgrounds in separate schemas. The integration connects to and writes through `HA_STATE_EVENT`; its backing tables and indexes are implementation details. The integration does not create database users or objects.
 
 ## Configure the integration
 
@@ -60,7 +71,7 @@ Enable TLS authentication for the Autonomous Database and allow the Home Assista
 
 ## Check operation and share diagnostics
 
-Check Home Assistant logs for Oracle connection or batch-write errors. If you need help, open the Oracle State Exporter config entry menu and download its diagnostics JSON, then attach that file here. Diagnostics include connection mode and aggregate delivery counters, but omit credentials, wallet paths, entity IDs, states, and attributes. Review the file before sharing it.
+Check Home Assistant logs for Oracle connection or batch-write errors. The startup log includes the running integration and expected database schema versions. If you need help, open the Oracle State Exporter config entry menu and download its diagnostics JSON, then attach that file here. Diagnostics also include both versions, connection mode, and aggregate delivery counters, but omit credentials, wallet paths, entity IDs, states, and attributes. Review the file before sharing it.
 
 ## Limitations
 

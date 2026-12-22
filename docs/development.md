@@ -23,7 +23,7 @@ The system Python does not have pytest or Home Assistant installed. A project-lo
 4. **Database smoke check:** after the user provisions a non-production Autonomous Database, use the saved SQLcl connection for schema inspection and, only when authorized, a small write/read check. Never use the production Green for an unapproved test.
 5. **Production rollout:** only after the user explicitly requests it, prepare a current backup, the exact files and actions, and a rollback plan before changing the Green.
 
-The current suite covers entity filtering, attribute policies, timestamp/state conversion, numeric parsing, and diagnostics privacy. Five pure tests pass on Windows with pytest's auto-loaded Home Assistant plugin disabled. The config-entry lifecycle test still needs the Home Assistant pytest plugin on Linux/WSL or CI. Keep verification results and any failure diagnostics in the plan or handoff notes; do not include passwords, wallet files, entity states, attributes, or database connection strings in repository artifacts.
+The current suite covers entity filtering, attribute policies, timestamp/state conversion, numeric parsing, diagnostics privacy, and the public database-view SQL contract. The config-entry lifecycle test still needs the Home Assistant pytest plugin on Linux/WSL or CI. Keep verification results and any failure diagnostics in the plan or handoff notes; do not include passwords, wallet files, entity states, attributes, or database connection strings in repository artifacts.
 
 ## Running static checks
 
@@ -53,10 +53,14 @@ On Windows, the pure exporter and diagnostics tests can be run with the HA plugi
 
 ```powershell
 $env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = '1'
-.\.venv\Scripts\python.exe -m pytest -p pytest_asyncio.plugin tests\test_exporter.py tests\test_diagnostics.py
+.\.venv\Scripts\python.exe -m pytest -p pytest_asyncio.plugin tests\test_exporter.py tests\test_diagnostics.py tests\test_db.py
 ```
 
 This Windows command does not run `tests/test_integration.py`; that uses Home Assistant's fixture plugin and must run on Linux/WSL or CI.
+
+## Release versioning
+
+The Home Assistant manifest and `const.py` both declare the integration version; keep them aligned. The version appears in the startup log and downloadable diagnostics. Record user-visible changes in the root [CHANGELOG](../CHANGELOG.md). The Oracle status row tracks the integration release separately from its integer database schema version. Update its release value in a database migration/release script whenever a release is rolled out; increment the schema number only when the database contract or objects change.
 
 ## Licensing and reuse
 

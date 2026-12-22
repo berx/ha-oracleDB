@@ -16,21 +16,14 @@ from .const import (
     CONF_WALLET_LOCATION,
     CONF_WALLET_PASSWORD,
     CONNECT_TIMEOUT_SECONDS,
+    EVENT_VIEW,
     MODE_MTLS,
 )
 
-_MERGE_SQL = """
-MERGE INTO HA_STATE_EVENT destination
+_MERGE_SQL = f"""
+MERGE INTO {EVENT_VIEW} destination
 USING (
-    SELECT :event_id AS event_id,
-           :event_time AS event_time,
-           :entity_id AS entity_id,
-           :old_state AS old_state,
-           :new_state AS new_state,
-           :numeric_state AS numeric_state,
-           :attributes AS attributes,
-           :attributes_truncated AS attributes_truncated
-    FROM dual
+    SELECT :event_id AS event_id FROM dual
 ) source
 ON (destination.event_id = source.event_id)
 WHEN NOT MATCHED THEN INSERT (
@@ -44,13 +37,13 @@ WHEN NOT MATCHED THEN INSERT (
     attributes_truncated
 ) VALUES (
     source.event_id,
-    source.event_time,
-    source.entity_id,
-    source.old_state,
-    source.new_state,
-    source.numeric_state,
-    source.attributes,
-    source.attributes_truncated
+    :event_time,
+    :entity_id,
+    :old_state,
+    :new_state,
+    :numeric_state,
+    :attributes,
+    :attributes_truncated
 )
 """
 
@@ -76,10 +69,10 @@ def _connect_kwargs(config: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def test_connection(config: Mapping[str, Any]) -> None:
-    """Verify credentials and that the provisioned exporter table is readable."""
+    """Verify credentials and that the public exporter view is readable."""
     with oracledb.connect(**_connect_kwargs(config)) as connection:
         with connection.cursor() as cursor:
-            cursor.execute("SELECT EVENT_ID FROM HA_STATE_EVENT WHERE 1 = 0")
+            cursor.execute(f"SELECT EVENT_ID FROM {EVENT_VIEW} WHERE 1 = 0")
 
 
 def write_batch(config: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> None:
