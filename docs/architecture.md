@@ -12,14 +12,17 @@ Status: v1 source design. The user-provisioned Oracle schema has the internal-ta
 
 ## Runtime shape
 
-1. A UI config flow stores the DSN, dedicated database username/password, connection mode, optional wallet directory/password, include/exclude filters, and attribute policy in a Home Assistant config entry. It checks connectivity and confirms the public `HA_STATE_EVENT` view is accessible using Home Assistant's executor; database calls never run on the event loop.
-2. On entry setup, register one listener for `state_changed`. An empty include list means all entities. Excludes take precedence. No past events are fetched.
-3. Convert each accepted event to a small immutable row: UUID event key, event time converted to UTC, entity ID, old/new state, optional parsed numeric state, filtered attributes, and an attribute truncation marker.
-4. Put rows into a bounded in-memory queue. The event listener never waits for Oracle. When full, discard the oldest queued row to make room for the newest event and log a rate-limited warning with the drop count.
-5. A single background task drains bounded batches. It calls synchronous `python-oracledb` work through Home Assistant's executor, uses a short connection timeout and call timeout, and commits each batch.
-6. Write with `MERGE` into the public `HA_STATE_EVENT` view, keyed by the generated event UUID. The SQL source contains only the event ID; CLOB state binds are supplied directly in the insert branch. This avoids Oracle's `ORA-22849` error when a CLOB is projected by the `MERGE` source query. If a commit succeeds but its acknowledgement is lost, retrying that same in-memory batch does not add duplicate rows.
-7. Retry a failed batch a bounded number of times with backoff. After the retry budget, discard it and log the number of lost rows plus a safe Oracle error code where available. Never log the DSN, credentials, wallet paths/content, state values, or attributes.
-8. Unload removes the event listener and stops the writer. There is no durable queue: queued or in-flight rows can be lost during shutdown or a longer outage, and the logs must make those gaps visible.
+1. A UI config flow stores the DSN, dedicated database username/password, connection mode, optional wallet directory/password, include/exclude filters, and attribute policy in a Home Assistant config entry. An Options Flow lets users update `include`, `exclude`, and `attribute_policy` from the UI and reloads the entry automatically. Setup checks connectivity and confirms the public `HA_STATE_EVENT` view is accessible using Home Assistant's executor; database calls never run on the event loop.
+2. On entry setup, register one listener for `state_changed`. An empty include list means all entities. Excludes take precedence. Under `safe` or `none` attribute policies, attribute-only events where `old_state.state == new_state.state` and the exported attributes did not change are skipped. No past events are fetched.
+3. On the event loop, capture only a lightweight snapshot (`RawStateEvent`: UUID, UTC timestamp, entity ID, old/new state strings, shallow-copied raw attributes) and put it into a bounded in-memory queue (`maxsize=1,000`). The event listener never waits for Oracle and never performs JSON serialization or `Decimal` parsing. When full, discard the oldest queued row to make room for the newest event and log a rate-limited warning with the drop count.
+4. A single background task drains bounded batches (up to 250 rows or 3 seconds) and runs serialization (`_json_safe`, `json.dumps`, `Decimal` parsing) and synchronous `python-oracledb` work inside Home Assistant's executor.
+5. `OracleWriter` maintains a single persistent connection (reconnecting on broken-session errors or after 30 minutes max lifetime), using a short connection timeout and call timeout, and commits each batch.
+6. Write with `MERGE` into the public `HA_STATE_EVENT` view, keyed by the generated event UUID. If a commit succeeds but its acknowledgement is lost, retrying that same in-memory batch does not add duplicate rows.
+7. Errors are classified:
+   - **Row-level DML/data errors:** fall back to single-row inserts so valid rows in the batch are preserved; for any individual row that still fails, write a synthetic `oracle_state_exporter.write_failure` row into `HA_STATE_EVENT` containing `event_time`, `original_event_id`, `ora_code`, and bounded sanitized error text.
+   - **Permanent errors** (`ORA-01017`, `ORA-28000`, `ORA-00942`, `ORA-01536`, etc.): stop retrying immediately, log the safe Oracle error code, raise a Home Assistant Repair issue (`permanent_database_error`), and sleep for the max circuit-breaker interval (15 minutes). The Repair issue is cleared automatically if a later write succeeds.
+   - **Transient/network errors:** enter a loop-level circuit breaker (15s → 60s → 300s → 900s) instead of hammering Oracle on every batch. Never log the DSN, credentials, wallet paths/content, state values, or attributes.
+8. Unload removes the event listener and cancels the writer task. If Oracle is healthy (not in circuit-breaker backoff or permanent error), `async_stop()` attempts one short, bounded flush (5-second budget, no retries) of remaining queued/in-flight rows before closing the connection. Any rows that cannot be flushed are counted in `shutdown_pending` and logged.
 
 The integration persists only aggregate delivery counters and safe timestamps under its Home Assistant `.storage` entry. HA diagnostics download the connection mode, whether secrets are configured, filter counts, queue state, write/retry/drop totals, and the last numeric Oracle error code. It omits the DSN, username, passwords, wallet path, entity IDs, states, and attributes. Counters are saved periodically and on unload; the event queue itself is not persistent.
 
@@ -40,37 +43,41 @@ The view exposes the current relational contract:
 | Column | Type | Purpose |
 | --- | --- | --- |
 | `EVENT_ID` | `VARCHAR2(36)` primary key | Client-generated UUID; makes batch retries idempotent |
-| `EVENT_TIME` | `TIMESTAMP(6) WITH TIME ZONE` | Original event timestamp normalized to UTC |
+| `EVENT_TIME` | `TIMESTAMP(6)` | Original event timestamp normalized to UTC (naive UTC; Oracle does not allow interval partitioning on `TIMESTAMP WITH TIME ZONE`) |
 | `ENTITY_ID` | `VARCHAR2(255 CHAR)` | Home Assistant entity identifier |
-| `OLD_STATE` | `CLOB` | Prior value, nullable when the entity is first created |
-| `NEW_STATE` | `CLOB` | Exact new state string; nullable when an entity is removed |
+| `OLD_STATE` | `VARCHAR2(255 CHAR)` | Prior value, nullable when the entity is first created |
+| `NEW_STATE` | `VARCHAR2(255 CHAR)` | Exact new state string; nullable when an entity is removed |
 | `NUMERIC_STATE` | `NUMBER` | Parsed finite decimal value when the state is numeric; otherwise `NULL` |
 | `ATTRIBUTES` | native `JSON` | Filtered new-state attributes |
 | `ATTRIBUTES_TRUNCATED` | `NUMBER(1)` | `1` when attribute values or structure were clipped or replaced to respect serialization limits |
 
 The initial `HA_STATE_EVENT` view selects these columns directly from `HA_STATE_EVENT_INTERNAL`. Oracle marks all eight columns insertable through this view. The exporter uses the public view for both connectivity checks and writes. The table can later be replaced by another backing table layout or supporting objects while preserving this view contract.
 
-The release marker is separate from the event schema. `HA_ORACLE_EXPORT_STATUS_INTERNAL` stores the integration release (`0.1.0`), database schema version (`1`), provisioning status, and update time. SQL users inspect it through the `HA_ORACLE_EXPORT_STATUS` view. The Home Assistant integration version is also included in its downloadable diagnostics and startup log. Update the status row as part of a future release's database migration or release procedure; increment `SCHEMA_VERSION` only when database objects or their contract change.
+The release marker is separate from the event schema. `HA_ORACLE_EXPORT_STATUS_INTERNAL` stores the integration release (`0.2.1`), database schema version (`2`), provisioning status, and update time. SQL users inspect it through the `HA_ORACLE_EXPORT_STATUS` view. The Home Assistant integration version is also included in its downloadable diagnostics and startup log. Update the status row as part of a future release's database migration or release procedure; increment `SCHEMA_VERSION` only when database objects or their contract change.
 
-Oracle supports `MERGE` into an updatable view. The initial failure was caused by selecting CLOB values in the `USING` source projection, which produced `ORA-22849` on the live 26ai database. The revised statement selects only the event ID and supplies CLOB binds in the insert values. A rollback-only live SQL check confirmed this form works through the view and left no smoke-test row. A future JSON-relational duality view has a different document interface and may not support this same `MERGE` shape; validate that write path and adjust the adapter when choosing that design. Do not add a universal partitioning scheme at v1: the Always Free storage budget is small, table sizes are not yet measured, and partitioning availability/benefit must be checked for the chosen Autonomous workload and entitlement before it becomes a dependency.
+`OLD_STATE` and `NEW_STATE` use `VARCHAR2(255 CHAR)` instead of `CLOB` because Home Assistant Core enforces a strict 255-character limit on primary entity state strings (`MAX_LENGTH_STATE_STATE = 255` in `homeassistant/const.py`; see [Home Assistant State Objects](https://www.home-assistant.io/docs/configuration/state_object/) and [Entity Developer Docs](https://developers.home-assistant.io/docs/core/entity/)). Avoiding `CLOB` removes LOB storage/locator overhead and eliminates the `ORA-22849` `MERGE` issue.
+
+`HA_STATE_EVENT_INTERNAL` uses weekly interval partitioning (`PARTITION BY RANGE (EVENT_TIME) INTERVAL (NUMTODSINTERVAL(7, 'DAY'))`) with a `LOCAL` index on `(ENTITY_ID, EVENT_TIME)`. This allows fast retention cleanup (`ALTER TABLE HA_STATE_EVENT_INTERNAL DROP PARTITION <name> UPDATE GLOBAL INDEXES`) within the Always Free storage quota without slow `DELETE` statements. For future schema changes on populated tables, the convention is to rename the existing table to `<TABLE_NAME>_YYYYMMDD` and create the new table.
 
 The native JSON type is appropriate for the chosen 26ai target and is directly bindable by `python-oracledb`. It keeps common fields relational and lets later SQL analysis inspect optional attributes. It requires Oracle 21c or later; 26ai satisfies that. If an older on-premises database (for example, 19c) becomes a deployment target, evaluate a `CLOB IS JSON` compatibility schema then instead of silently assuming native JSON is available.
 
 Example analysis queries:
 
 ```sql
--- State changes for one entity, in event order
-SELECT event_time, old_state, new_state, numeric_state
+-- State changes for one entity, in event order (with explicit UTC conversion)
+SELECT FROM_TZ(event_time, 'UTC') AS event_time_utc,
+       old_state, new_state, numeric_state
 FROM ha_state_event
 WHERE entity_id = 'sensor.living_room_temperature'
 ORDER BY event_time;
 
--- Numeric samples over a time interval
-SELECT event_time, numeric_state,
+-- Numeric samples over a time interval (last 7 days UTC)
+SELECT FROM_TZ(event_time, 'UTC') AS event_time_utc,
+       numeric_state,
        json_value(attributes, '$.unit_of_measurement') AS unit
 FROM ha_state_event
 WHERE entity_id = 'sensor.living_room_temperature'
-  AND event_time >= SYSTIMESTAMP - INTERVAL '7' DAY
+  AND event_time >= SYS_EXTRACT_UTC(SYSTIMESTAMP) - INTERVAL '7' DAY
   AND numeric_state IS NOT NULL
 ORDER BY event_time;
 ```

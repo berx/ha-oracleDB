@@ -9,7 +9,7 @@
           "username": "Database username",
           "password": "Database password",
           "connection_mode": "Connection security",
-          "wallet_location": "Wallet directory on the Home Assistant host",
+          "wallet_location": "Wallet directory on the Home Assistant host (extracted tnsnames.ora & ewallet.pem)",
           "wallet_password": "Wallet password (if required)",
           "include": "Include entity patterns (comma separated)",
           "exclude": "Exclude entity patterns (comma separated)",
@@ -25,6 +25,25 @@
     },
     "abort": {
       "already_configured": "This Oracle destination is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Oracle State Exporter Options",
+        "description": "Update entity filters and attribute export policy. Changes reload the exporter immediately.",
+        "data": {
+          "include": "Include entity patterns (comma separated)",
+          "exclude": "Exclude entity patterns (comma separated)",
+          "attribute_policy": "Attribute export policy"
+        }
+      }
+    }
+  },
+  "issues": {
+    "permanent_database_error": {
+      "title": "Oracle State Exporter encountered a permanent database error ({ora_code})",
+      "description": "The exporter stopped retrying writes after receiving {ora_code}. Check the database user credentials, tablespace quota, privileges, or HA_STATE_EVENT view, then reload the integration if needed."
     }
   }
 }

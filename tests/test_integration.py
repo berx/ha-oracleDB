@@ -20,7 +20,7 @@ async def test_setup_unload_entry_without_oracle_connection(
 ) -> None:
     """The integration loads and unloads while Oracle access is mocked."""
     monkeypatch.setattr(
-        "custom_components.oracle_state_exporter.exporter.write_batch",
+        "custom_components.oracle_state_exporter.db.OracleWriter.write_batch",
         lambda *_args, **_kwargs: None,
     )
     entry = MockConfigEntry(

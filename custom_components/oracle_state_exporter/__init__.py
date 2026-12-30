@@ -4,10 +4,22 @@ from __future__ import annotations
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store
 
-from .const import DIAGNOSTICS_STORAGE_VERSION, DOMAIN
+from .const import (
+    DIAGNOSTICS_STORAGE_VERSION,
+    DOMAIN,
+    REPAIR_ISSUE_ID_PERMANENT_ERROR,
+)
 from .exporter import OracleStateExporter
+
+
+async def _async_update_listener(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> None:
+    """Reload the integration when options are updated in the UI."""
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -17,6 +29,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     await exporter.async_start()
     entry.runtime_data = exporter
+    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
 
 
@@ -28,7 +41,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Remove this entry's persisted diagnostic counters."""
+    """Remove persisted diagnostic counters and any active repair issues."""
+    ir.async_delete_issue(hass, DOMAIN, REPAIR_ISSUE_ID_PERMANENT_ERROR)
     store: Store[dict[str, object]] = Store(
         hass, DIAGNOSTICS_STORAGE_VERSION, f"{DOMAIN}_{entry.entry_id}"
     )

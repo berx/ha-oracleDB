@@ -14,9 +14,19 @@ This guide covers the future Home Assistant installation. The user-provisioned O
 
 ## Existing table migration
 
+For a database that already has an earlier `HA_STATE_EVENT_INTERNAL` table, the rule of thumb for schema changes is to rename the existing table to `HA_STATE_EVENT_INTERNAL_YYYYMMDD` (preserving historical rows for manual migration if desired) and run [02_create_state_table.sql](../oracle/02_create_state_table.sql) to create the new partitioned table.
+
 For a database that already has the original `HA_STATE_EVENT` table, inspect its row count and dependencies first. Then, as `HA_ORACLE_EXPORT`, run [04_migrate_state_table_to_internal.sql](../oracle/04_migrate_state_table_to_internal.sql). It renames the table and creates the 1:1 public view without copying rows. The migration is intended to run once.
 
 For an existing database that already has `HA_STATE_EVENT_INTERNAL` and `HA_STATE_EVENT` but not the release marker, run [05_register_version.sql](../oracle/05_register_version.sql) once as `HA_ORACLE_EXPORT`. Query `HA_ORACLE_EXPORT_STATUS` to see the registered integration version and schema status.
+
+### Retention via weekly partitions
+
+`HA_STATE_EVENT_INTERNAL` is interval-partitioned weekly on `EVENT_TIME`. To free space inside the schema quota without slow `DELETE` statements, drop older weekly partitions while keeping the global primary key index valid:
+
+```sql
+ALTER TABLE HA_STATE_EVENT_INTERNAL DROP PARTITION <partition_name> UPDATE GLOBAL INDEXES;
+```
 
 ## Home Assistant installation
 

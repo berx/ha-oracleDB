@@ -1,21 +1,40 @@
 -- Connect as HA_ORACLE_EXPORT and run once.
 -- Keep this schema dedicated to the exporter; use separate schemas for playgrounds.
+--
+-- OLD_STATE and NEW_STATE use VARCHAR2(255 CHAR) because Home Assistant enforces a
+-- strict 255-character limit on primary state strings (MAX_LENGTH_STATE_STATE = 255
+-- in homeassistant/const.py; see https://www.home-assistant.io/docs/configuration/state_object/
+-- and https://developers.home-assistant.io/docs/core/entity/).
+--
+-- EVENT_TIME uses TIMESTAMP(6) without time zone (always stored in UTC) because
+-- Oracle does not support INTERVAL partitioning on TIMESTAMP WITH TIME ZONE
+-- (ORA-03001). Convert on SELECT if needed with FROM_TZ(EVENT_TIME, 'UTC').
+--
+-- Partitioned weekly on EVENT_TIME for retention management. To drop an old partition
+-- while keeping the global primary key index valid:
+--   ALTER TABLE HA_STATE_EVENT_INTERNAL DROP PARTITION <partition_name> UPDATE GLOBAL INDEXES;
 CREATE TABLE HA_STATE_EVENT_INTERNAL (
-    EVENT_ID            VARCHAR2(36 CHAR) NOT NULL,
-    EVENT_TIME          TIMESTAMP(6) WITH TIME ZONE NOT NULL,
-    ENTITY_ID           VARCHAR2(255 CHAR) NOT NULL,
-    OLD_STATE           CLOB,
-    NEW_STATE           CLOB,
-    NUMERIC_STATE       NUMBER,
-    ATTRIBUTES          JSON NOT NULL,
+    EVENT_ID             VARCHAR2(36 CHAR) NOT NULL,
+    EVENT_TIME           TIMESTAMP(6) NOT NULL,
+    ENTITY_ID            VARCHAR2(255 CHAR) NOT NULL,
+    OLD_STATE            VARCHAR2(255 CHAR),
+    NEW_STATE            VARCHAR2(255 CHAR),
+    NUMERIC_STATE        NUMBER,
+    ATTRIBUTES           JSON NOT NULL,
     ATTRIBUTES_TRUNCATED NUMBER(1, 0) DEFAULT 0 NOT NULL,
     CONSTRAINT HA_STATE_EVENT_INTERNAL_ATTRS_TRUNC_CK
         CHECK (ATTRIBUTES_TRUNCATED IN (0, 1)),
     CONSTRAINT HA_STATE_EVENT_INTERNAL_PK PRIMARY KEY (EVENT_ID)
+)
+PARTITION BY RANGE (EVENT_TIME)
+INTERVAL (NUMTODSINTERVAL(7, 'DAY'))
+(
+    PARTITION HA_STATE_EVENT_P_INIT VALUES LESS THAN (TIMESTAMP '2026-01-01 00:00:00')
 );
 
 CREATE INDEX HA_STATE_EVENT_INTERNAL_ENTITY_TIME_IX
-    ON HA_STATE_EVENT_INTERNAL (ENTITY_ID, EVENT_TIME);
+    ON HA_STATE_EVENT_INTERNAL (ENTITY_ID, EVENT_TIME)
+    LOCAL;
 
 -- Stable SQL-facing name. Future document views can replace this 1:1 view.
 CREATE OR REPLACE VIEW HA_STATE_EVENT AS
@@ -45,7 +64,7 @@ CREATE TABLE HA_ORACLE_EXPORT_STATUS_INTERNAL (
 INSERT INTO HA_ORACLE_EXPORT_STATUS_INTERNAL (
     STATUS_ID, INTEGRATION_VERSION, SCHEMA_VERSION, STATUS, UPDATED_AT
 ) VALUES (
-    1, '0.1.0', 1, 'READY', SYSTIMESTAMP AT TIME ZONE 'UTC'
+    1, '0.2.1', 2, 'READY', SYSTIMESTAMP AT TIME ZONE 'UTC'
 );
 
 CREATE OR REPLACE VIEW HA_ORACLE_EXPORT_STATUS AS

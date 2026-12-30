@@ -1,15 +1,15 @@
 # Oracle State Exporter for Home Assistant
 
-Current version: **0.1.0** · [Changelog](CHANGELOG.md)
+Current version: **0.2.1** · [Changelog](CHANGELOG.md)
 
 Export Home Assistant entity state changes to an Oracle database for long-term storage and analysis. Home Assistant Recorder continues using its existing database; this integration writes through a separate Oracle view.
 
 ## What it does
 
-- Listens for `state_changed` events. By default, it includes every entity; optional include and exclude patterns can narrow the export.
-- Sends event time in UTC, entity ID, old and new state, an optional numeric value, and selected attributes.
-- Writes in batches without blocking Home Assistant's event loop.
-- Uses a bounded queue and retries temporary database errors. A long outage can cause gaps; this version does not backfill missed history.
+- Listens for `state_changed` events. By default, it includes every entity; optional include and exclude patterns can narrow the export and can be updated later from the integration's **Configure** (Options) menu.
+- Sends event time in UTC, entity ID, old and new state, an optional numeric value, and selected attributes. Under `safe` or `none` attribute policies, attribute-only events where the state and exported attributes did not change are skipped.
+- Writes in batches over a persistent connection without blocking Home Assistant's event loop.
+- Uses a bounded queue, a circuit breaker for outages, single-row fallback for row-level DML errors (recording a synthetic `oracle_state_exporter.write_failure` row in Oracle), and a Home Assistant Repair issue for permanent database errors. A long outage can cause gaps; this version does not backfill missed history.
 
 The default attribute policy exports only common measurement metadata (`unit_of_measurement`, `device_class`, `state_class`, and `last_reset`). Entity states can themselves contain personal information, so use the include and exclude filters deliberately. Choosing all attributes is an explicit opt-in.
 
@@ -78,7 +78,7 @@ Check Home Assistant logs for Oracle connection or batch-write errors. The start
 - Recorder remains on its current supported database. This integration does not read or modify Recorder data.
 - Only live state changes are exported. There is no historical backfill or Oracle-to-Home-Assistant query feature in this version.
 - Data is queued in memory. A full queue, prolonged outage, restart, or shutdown can leave gaps; check logs and diagnostics after a failure.
-- The schema quota limits how much space this export can consume in the shared Autonomous Database. No automatic retention or deletion is configured.
+- The schema quota limits how much space this export can consume in the shared Autonomous Database. `HA_STATE_EVENT_INTERNAL` is interval-partitioned weekly on `EVENT_TIME` so old partitions can be dropped manually (`ALTER TABLE HA_STATE_EVENT_INTERNAL DROP PARTITION ... UPDATE GLOBAL INDEXES`), though no automatic retention job is configured.
 
 ## License
 

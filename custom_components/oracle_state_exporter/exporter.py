@@ -3,28 +3,31 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 import fnmatch
 import itertools
 import json
 import logging
 import math
 import time
-import uuid
-from collections.abc import Mapping
-from dataclasses import dataclass
-from datetime import date, datetime, timezone
-from decimal import Decimal, InvalidOperation
 from typing import Any
+import uuid
 
 from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.core import Event, HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store
 
 from .const import (
     ATTRIBUTE_POLICY_ALL,
     ATTRIBUTE_POLICY_NONE,
     ATTRIBUTE_POLICY_SAFE,
+    CALL_TIMEOUT_MS,
+    CIRCUIT_BREAKER_DELAYS_SECONDS,
     CONF_ATTRIBUTE_POLICY,
     CONF_EXCLUDE,
     CONF_INCLUDE,
@@ -32,22 +35,39 @@ from .const import (
     DIAGNOSTICS_SAVE_INTERVAL_SECONDS,
     DIAGNOSTICS_STORAGE_VERSION,
     DOMAIN,
+    FAILURE_ENTITY_ID,
     FLUSH_INTERVAL_SECONDS,
     INTEGRATION_VERSION,
     MAX_ATTRIBUTE_BYTES,
     MAX_BATCH_SIZE,
     MAX_QUEUED_EVENTS,
-    MAX_WRITE_ATTEMPTS,
-    RETRY_DELAYS_SECONDS,
+    NON_RETRYABLE_ORACLE_CODES,
+    REPAIR_ISSUE_ID_PERMANENT_ERROR,
+    ROW_LEVEL_ORACLE_CODES,
     SAFE_ATTRIBUTE_KEYS,
+    SHUTDOWN_CALL_TIMEOUT_MS,
+    SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
 )
-from .db import write_batch
+from .db import OracleWriter
 
 _LOGGER = logging.getLogger(__name__)
 _MAX_ATTRIBUTE_NODES = 256
 _MAX_ATTRIBUTE_ITEMS = 64
 _MAX_ATTRIBUTE_STRING_CHARS = 512
 _MAX_ATTRIBUTE_DEPTH = 8
+_MAX_ERROR_TEXT_CHARS = 1024
+
+
+@dataclass(frozen=True, slots=True)
+class RawStateEvent:
+    """Lightweight event snapshot captured on the event loop."""
+
+    event_id: str
+    event_time: datetime
+    entity_id: str
+    old_state: str | None
+    new_state: str | None
+    raw_attributes: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,10 +84,12 @@ class StateChange:
     attributes_truncated: int
 
     def as_bind_values(self) -> dict[str, Any]:
-        """Return driver bind values for this event."""
+        """Return driver bind values for this event (EVENT_TIME as naive UTC)."""
         return {
             "event_id": self.event_id,
-            "event_time": self.event_time,
+            "event_time": self.event_time.astimezone(timezone.utc).replace(
+                tzinfo=None
+            ),
             "entity_id": self.entity_id,
             "old_state": self.old_state,
             "new_state": self.new_state,
@@ -75,6 +97,15 @@ class StateChange:
             "attributes": self.attributes,
             "attributes_truncated": self.attributes_truncated,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class BatchWriteResult:
+    """Outcome of one executor batch write (including any single-row fallback)."""
+
+    rows_written: int
+    rows_lost: int
+    failure_rows_written: int
 
 
 def _patterns(value: str | None) -> tuple[str, ...]:
@@ -97,6 +128,25 @@ def _entity_is_included(
     return not include or any(
         fnmatch.fnmatchcase(entity_id, pattern) for pattern in include
     )
+
+
+def _is_redundant_attribute_only_change(
+    old_state: State | None, new_state: State | None, policy: str
+) -> bool:
+    """Return True when state is unchanged and filtered attributes did not change."""
+    if old_state is None or new_state is None:
+        return False
+    if old_state.state != new_state.state:
+        return False
+    if policy == ATTRIBUTE_POLICY_NONE:
+        return True
+    if policy == ATTRIBUTE_POLICY_SAFE:
+        old_attrs = old_state.attributes if isinstance(old_state.attributes, Mapping) else {}
+        new_attrs = new_state.attributes if isinstance(new_state.attributes, Mapping) else {}
+        old_safe = {k: old_attrs[k] for k in SAFE_ATTRIBUTE_KEYS if k in old_attrs}
+        new_safe = {k: new_attrs[k] for k in SAFE_ATTRIBUTE_KEYS if k in new_attrs}
+        return old_safe == new_safe
+    return False
 
 
 def _json_safe(
@@ -148,15 +198,11 @@ def _json_safe(
     return None
 
 
-def _attributes_for(
-    state: State | None, policy: str
+def _normalize_attributes(
+    source: Mapping[str, Any] | None, policy: str
 ) -> tuple[dict[str, Any], int]:
     """Filter and bound attributes, recording when the all policy is capped."""
-    if state is None or policy == ATTRIBUTE_POLICY_NONE:
-        return {}, 0
-
-    source = state.attributes
-    if not isinstance(source, Mapping):
+    if not isinstance(source, Mapping) or policy == ATTRIBUTE_POLICY_NONE:
         return {}, 0
 
     policy_truncated = [False]
@@ -190,12 +236,21 @@ def _attributes_for(
     return safe_normalized, 1
 
 
-def _numeric_state(state: State | None) -> Decimal | None:
-    """Parse finite numeric state strings while retaining the original string."""
+def _attributes_for(
+    state: State | None, policy: str
+) -> tuple[dict[str, Any], int]:
+    """Filter and bound attributes for a Home Assistant State object."""
     if state is None:
+        return {}, 0
+    return _normalize_attributes(state.attributes, policy)
+
+
+def _numeric_state_from_str(state_value: str | None) -> Decimal | None:
+    """Parse finite numeric state strings while retaining the original string."""
+    if state_value is None:
         return None
     try:
-        value = Decimal(state.state)
+        value = Decimal(state_value)
     except (InvalidOperation, ValueError):
         return None
     if not value.is_finite() or value == 0:
@@ -205,48 +260,120 @@ def _numeric_state(state: State | None) -> Decimal | None:
     return value
 
 
-def _to_record(event: Event, entity_id: str, policy: str) -> StateChange:
-    """Extract a state event without retaining the full Home Assistant objects."""
+def _numeric_state(state: State | None) -> Decimal | None:
+    """Parse finite numeric state strings from a State object."""
+    if state is None:
+        return None
+    return _numeric_state_from_str(state.state)
+
+
+def _utc_timestamp(value: datetime) -> datetime:
+    """Normalize a datetime to UTC."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _to_raw_event(event: Event, entity_id: str, policy: str) -> RawStateEvent:
+    """Capture a lightweight event snapshot on the event loop without JSON work."""
     old_state: State | None = event.data.get("old_state")
     new_state: State | None = event.data.get("new_state")
-    timestamp: datetime = event.time_fired
-    if timestamp.tzinfo is None:
-        timestamp = timestamp.replace(tzinfo=timezone.utc)
-    else:
-        timestamp = timestamp.astimezone(timezone.utc)
 
-    attributes, truncated = _attributes_for(new_state, policy)
-    return StateChange(
+    raw_attributes: dict[str, Any] = {}
+    if new_state is not None and isinstance(new_state.attributes, Mapping):
+        if policy == ATTRIBUTE_POLICY_ALL:
+            raw_attributes = dict(new_state.attributes)
+        elif policy == ATTRIBUTE_POLICY_SAFE:
+            raw_attributes = {
+                key: new_state.attributes[key]
+                for key in SAFE_ATTRIBUTE_KEYS
+                if key in new_state.attributes
+            }
+
+    return RawStateEvent(
         event_id=str(uuid.uuid4()),
-        event_time=timestamp,
+        event_time=_utc_timestamp(event.time_fired),
         entity_id=entity_id,
         old_state=old_state.state if old_state is not None else None,
         new_state=new_state.state if new_state is not None else None,
-        numeric_state=_numeric_state(new_state),
+        raw_attributes=raw_attributes,
+    )
+
+
+def _raw_to_record(raw: RawStateEvent, policy: str) -> StateChange:
+    """Convert a RawStateEvent into a bounded StateChange (runs in executor)."""
+    attributes, truncated = _normalize_attributes(raw.raw_attributes, policy)
+    return StateChange(
+        event_id=raw.event_id,
+        event_time=raw.event_time,
+        entity_id=raw.entity_id,
+        old_state=raw.old_state,
+        new_state=raw.new_state,
+        numeric_state=_numeric_state_from_str(raw.new_state),
         attributes=attributes,
         attributes_truncated=truncated,
     )
 
 
-def _safe_oracle_code(error: Exception) -> str:
-    """Extract only an Oracle numeric error code, never its message or DSN."""
-    try:
-        driver_error = error.args[0]
-        code = getattr(driver_error, "code", None)
-    except (IndexError, TypeError):
-        return ""
-    if isinstance(code, int):
-        return f" (ORA-{code:05d})"
-    return ""
+def _to_record(event: Event, entity_id: str, policy: str) -> StateChange:
+    """Extract a state event directly into a bounded StateChange."""
+    return _raw_to_record(_to_raw_event(event, entity_id, policy), policy)
 
 
 def _oracle_error_code(error: Exception) -> int | None:
-    """Return an Oracle numeric code without retaining its message."""
+    """Return a positive Oracle numeric code without retaining its message."""
     try:
         code = getattr(error.args[0], "code", None)
     except (IndexError, TypeError):
         return None
-    return code if isinstance(code, int) else None
+    return code if isinstance(code, int) and code > 0 else None
+
+
+def _safe_oracle_code(error: Exception) -> str:
+    """Extract only an Oracle or driver error code, never its message or DSN."""
+    code = _oracle_error_code(error)
+    if code is not None:
+        return f" (ORA-{code:05d})"
+    try:
+        full_code = getattr(error.args[0], "full_code", None)
+    except (IndexError, TypeError):
+        return ""
+    if isinstance(full_code, str) and full_code:
+        return f" ({full_code})"
+    return ""
+
+
+def _safe_error_text(error: Exception) -> str:
+    """Return bounded error text for synthetic failure rows."""
+    text = str(error).strip()
+    if len(text) > _MAX_ERROR_TEXT_CHARS:
+        return text[:_MAX_ERROR_TEXT_CHARS]
+    return text or type(error).__name__
+
+
+def _synthetic_failure_row(
+    failed_row: Mapping[str, Any], error: Exception
+) -> dict[str, Any]:
+    """Build a synthetic Oracle row recording a row-level DML failure."""
+    code = _oracle_error_code(error)
+    new_state = f"ORA-{code:05d}" if code is not None else type(error).__name__
+    attributes: dict[str, Any] = {
+        "original_event_id": failed_row["event_id"],
+        "error": _safe_error_text(error),
+    }
+    if code is not None:
+        attributes["ora_code"] = code
+
+    return {
+        "event_id": str(uuid.uuid4()),
+        "event_time": _utc_timestamp(failed_row["event_time"]).replace(tzinfo=None),
+        "entity_id": FAILURE_ENTITY_ID,
+        "old_state": None,
+        "new_state": new_state[:255],
+        "numeric_state": None,
+        "attributes": attributes,
+        "attributes_truncated": 0,
+    }
 
 
 def _utc_now() -> str:
@@ -258,10 +385,15 @@ class OracleStateExporter:
     """Listen for state changes and write them from a background task."""
 
     def __init__(
-        self, hass: HomeAssistant, config: Mapping[str, Any], entry_id: str
+        self,
+        hass: HomeAssistant,
+        config: Mapping[str, Any],
+        entry_id: str,
+        writer: OracleWriter | None = None,
     ) -> None:
         self.hass = hass
         self.config = dict(config)
+        self._writer = writer or OracleWriter()
         self._include = _patterns(self.config.get(CONF_INCLUDE))
         self._exclude = _patterns(self.config.get(CONF_EXCLUDE))
         self._attribute_policy = self.config.get(
@@ -274,12 +406,14 @@ class OracleStateExporter:
         }:
             self._attribute_policy = ATTRIBUTE_POLICY_SAFE
 
-        self._queue: asyncio.Queue[StateChange] = asyncio.Queue(
+        self._queue: asyncio.Queue[RawStateEvent] = asyncio.Queue(
             maxsize=MAX_QUEUED_EVENTS
         )
+        self._active_batch: list[RawStateEvent] = []
         self._unsubscribe: Any = None
         self._writer_task: asyncio.Task[None] | None = None
-        self._inflight_count = 0
+        self._consecutive_failures = 0
+        self._permanent_error = False
         self._dropped_since_log = 0
         self._last_drop_log = 0.0
         self._last_stats_save_request = 0.0
@@ -295,6 +429,7 @@ class OracleStateExporter:
             "rows_written": 0,
             "batches_failed": 0,
             "rows_lost": 0,
+            "failure_rows_written": 0,
             "queue_dropped": 0,
             "shutdown_pending": 0,
             "retry_attempts": 0,
@@ -329,13 +464,12 @@ class OracleStateExporter:
         )
 
     async def async_stop(self) -> None:
-        """Remove the listener and cancel the writer without blocking the loop."""
+        """Stop listening, attempt a bounded flush if healthy, and close Oracle."""
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None
 
         task = self._writer_task
-        pending_at_stop = self._queue.qsize() + self._inflight_count
         if task is not None:
             task.cancel()
             try:
@@ -344,11 +478,40 @@ class OracleStateExporter:
                 pass
             self._writer_task = None
 
-        self._stats["shutdown_pending"] += pending_at_stop
+        remaining = list(self._active_batch)
+        self._active_batch.clear()
+        while True:
+            try:
+                remaining.append(self._queue.get_nowait())
+                self._queue.task_done()
+            except asyncio.QueueEmpty:
+                break
 
+        pending_at_stop = len(remaining)
+        if remaining and self._consecutive_failures == 0 and not self._permanent_error:
+            try:
+                await asyncio.wait_for(
+                    self._async_shutdown_flush(remaining),
+                    timeout=SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
+                )
+                pending_at_stop = 0
+            except (TimeoutError, asyncio.CancelledError):
+                _LOGGER.warning(
+                    "Oracle state exporter shutdown flush timed out after %ss",
+                    SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
+                )
+            except Exception as error:  # noqa: BLE001 - best-effort flush
+                _LOGGER.warning(
+                    "Oracle state exporter shutdown flush failed%s",
+                    _safe_oracle_code(error),
+                )
+
+        await self.hass.async_add_executor_job(self._writer.close)
+
+        self._stats["shutdown_pending"] += pending_at_stop
         if pending_at_stop:
             _LOGGER.warning(
-                "Oracle state exporter stopped with up to %s queued or in-flight "
+                "Oracle state exporter stopped with %s queued or in-flight "
                 "state changes; some may not have reached Oracle",
                 pending_at_stop,
             )
@@ -357,15 +520,26 @@ class OracleStateExporter:
 
         await self._async_save_stats()
 
+    async def _async_shutdown_flush(self, remaining: list[RawStateEvent]) -> None:
+        """Flush remaining events in bounded chunks with no retries."""
+        for start in range(0, len(remaining), MAX_BATCH_SIZE):
+            chunk = remaining[start : start + MAX_BATCH_SIZE]
+            result = await self.hass.async_add_executor_job(
+                self._flush_batch_sync, chunk, SHUTDOWN_CALL_TIMEOUT_MS
+            )
+            self._record_batch_result(result)
+
     def diagnostics_snapshot(self) -> dict[str, Any]:
         """Return persisted counters plus current bounded queue state."""
         return {
             **self._stats,
             "running": self._writer_task is not None
             and not self._writer_task.done(),
+            "circuit_breaker_open": self._consecutive_failures > 0,
+            "permanent_error": self._permanent_error,
             "queue_size": self._queue.qsize(),
             "queue_limit": MAX_QUEUED_EVENTS,
-            "inflight_rows": self._inflight_count,
+            "inflight_rows": len(self._active_batch),
         }
 
     def _restore_stats(self, saved_stats: dict[str, Any]) -> None:
@@ -375,6 +549,7 @@ class OracleStateExporter:
             "rows_written",
             "batches_failed",
             "rows_lost",
+            "failure_rows_written",
             "queue_dropped",
             "shutdown_pending",
             "retry_attempts",
@@ -398,9 +573,7 @@ class OracleStateExporter:
         if now - self._last_stats_save_request < DIAGNOSTICS_SAVE_INTERVAL_SECONDS:
             return
         self._last_stats_save_request = now
-        self._stats_store.async_delay_save(
-            self._stats_snapshot, 2
-        )
+        self._stats_store.async_delay_save(self._stats_snapshot, 2)
 
     def _stats_snapshot(self) -> dict[str, Any]:
         """Return only JSON-safe aggregate diagnostics, never event data."""
@@ -424,7 +597,14 @@ class OracleStateExporter:
         ):
             return
 
-        record = _to_record(event, entity_id, self._attribute_policy)
+        old_state: State | None = event.data.get("old_state")
+        new_state: State | None = event.data.get("new_state")
+        if _is_redundant_attribute_only_change(
+            old_state, new_state, self._attribute_policy
+        ):
+            return
+
+        record = _to_raw_event(event, entity_id, self._attribute_policy)
         try:
             self._queue.put_nowait(record)
             return
@@ -452,58 +632,169 @@ class OracleStateExporter:
             self._last_drop_log = now
             self._schedule_save_stats()
 
-    async def _take_batch(self) -> list[StateChange]:
-        """Wait for a row, then gather a batch until its deadline or size limit."""
-        batch = [await self._queue.get()]
+    async def _take_batch(self) -> None:
+        """Wait for a row, then gather a batch into _active_batch."""
+        self._active_batch = [await self._queue.get()]
         deadline = asyncio.get_running_loop().time() + FLUSH_INTERVAL_SECONDS
 
-        while len(batch) < MAX_BATCH_SIZE:
+        while len(self._active_batch) < MAX_BATCH_SIZE:
             timeout = deadline - asyncio.get_running_loop().time()
             if timeout <= 0:
                 break
             try:
-                batch.append(await asyncio.wait_for(self._queue.get(), timeout))
+                self._active_batch.append(
+                    await asyncio.wait_for(self._queue.get(), timeout)
+                )
             except TimeoutError:
                 break
-        return batch
+
+    def _flush_batch_sync(
+        self,
+        raw_batch: list[RawStateEvent],
+        call_timeout_ms: int = CALL_TIMEOUT_MS,
+    ) -> BatchWriteResult:
+        """Serialize and write a batch in the executor, with single-row fallback."""
+        bind_rows = [
+            _raw_to_record(raw, self._attribute_policy).as_bind_values()
+            for raw in raw_batch
+        ]
+        try:
+            self._writer.write_batch(
+                self.config, bind_rows, call_timeout_ms=call_timeout_ms
+            )
+            return BatchWriteResult(
+                rows_written=len(bind_rows),
+                rows_lost=0,
+                failure_rows_written=0,
+            )
+        except Exception as error:  # noqa: BLE001 - classify below
+            ora_code = _oracle_error_code(error)
+            is_row_error = ora_code in ROW_LEVEL_ORACLE_CODES or isinstance(
+                error, (ValueError, TypeError)
+            )
+            if not is_row_error:
+                raise
+
+            _LOGGER.warning(
+                "Oracle batch write hit row-level error%s; falling back to "
+                "single-row inserts for %s row(s)",
+                _safe_oracle_code(error),
+                len(bind_rows),
+            )
+            written = 0
+            lost = 0
+            failure_rows = 0
+            for row in bind_rows:
+                try:
+                    self._writer.write_single(
+                        self.config, row, call_timeout_ms=call_timeout_ms
+                    )
+                    written += 1
+                except Exception as row_error:  # noqa: BLE001
+                    lost += 1
+                    _LOGGER.warning(
+                        "Oracle single-row insert failed%s; recording synthetic "
+                        "failure event",
+                        _safe_oracle_code(row_error),
+                    )
+                    try:
+                        self._writer.write_single(
+                            self.config,
+                            _synthetic_failure_row(row, row_error),
+                            call_timeout_ms=call_timeout_ms,
+                        )
+                        failure_rows += 1
+                    except Exception as failure_error:  # noqa: BLE001
+                        _LOGGER.error(
+                            "Could not write synthetic failure event to Oracle%s",
+                            _safe_oracle_code(failure_error),
+                        )
+
+            return BatchWriteResult(
+                rows_written=written,
+                rows_lost=lost,
+                failure_rows_written=failure_rows,
+            )
+
+    def _record_batch_result(self, result: BatchWriteResult) -> None:
+        """Update aggregate stats after a completed batch or fallback."""
+        self._stats["batches_succeeded"] += 1
+        self._stats["rows_written"] += result.rows_written
+        self._stats["rows_lost"] += result.rows_lost
+        self._stats["failure_rows_written"] += result.failure_rows_written
+        self._stats["last_success_at"] = _utc_now()
+        self._schedule_save_stats()
 
     async def _async_write_loop(self) -> None:
-        """Drain and retry batches, keeping blocking Oracle work off-loop."""
+        """Drain batches with circuit-breaker backoff and error classification."""
         while True:
-            batch = await self._take_batch()
-            self._inflight_count = len(batch)
-            bind_rows = [record.as_bind_values() for record in batch]
+            await self._take_batch()
+            batch = self._active_batch
 
-            for attempt in range(MAX_WRITE_ATTEMPTS):
-                try:
-                    await self.hass.async_add_executor_job(
-                        write_batch, self.config, bind_rows
-                    )
-                    self._stats["batches_succeeded"] += 1
-                    self._stats["rows_written"] += len(batch)
-                    self._stats["last_success_at"] = _utc_now()
+            try:
+                result = await self.hass.async_add_executor_job(
+                    self._flush_batch_sync, batch
+                )
+            except Exception as error:  # noqa: BLE001 - classified below
+                ora_code = _oracle_error_code(error)
+                self._consecutive_failures += 1
+                self._stats["batches_failed"] += 1
+                self._stats["rows_lost"] += len(batch)
+                self._stats["last_failure_at"] = _utc_now()
+                self._stats["last_oracle_code"] = ora_code
+
+                for _record in batch:
+                    self._queue.task_done()
+                self._active_batch = []
+
+                if ora_code in NON_RETRYABLE_ORACLE_CODES:
+                    self._permanent_error = True
                     self._schedule_save_stats()
-                    break
-                except Exception as error:  # noqa: BLE001 - database errors are transient
-                    if attempt + 1 == MAX_WRITE_ATTEMPTS:
-                        code = _safe_oracle_code(error)
-                        self._stats["batches_failed"] += 1
-                        self._stats["rows_lost"] += len(batch)
-                        self._stats["last_failure_at"] = _utc_now()
-                        self._stats["last_oracle_code"] = _oracle_error_code(error)
-                        self._schedule_save_stats()
-                        _LOGGER.error(
-                            "Oracle write failed after %s attempts; discarded %s "
-                            "state change(s). Check the connection, schema, and "
-                            "database quota%s. The Oracle history may have gaps",
-                            MAX_WRITE_ATTEMPTS,
-                            len(batch),
-                            code,
-                        )
-                    else:
-                        self._stats["retry_attempts"] += 1
-                        await asyncio.sleep(RETRY_DELAYS_SECONDS[attempt])
+                    _LOGGER.error(
+                        "Oracle write stopped due to non-retryable error%s; "
+                        "discarded %s state change(s). Resolve the database "
+                        "issue (credentials, quota, or schema)",
+                        _safe_oracle_code(error),
+                        len(batch),
+                    )
+                    ir.async_create_issue(
+                        self.hass,
+                        DOMAIN,
+                        REPAIR_ISSUE_ID_PERMANENT_ERROR,
+                        is_fixable=False,
+                        severity=ir.IssueSeverity.ERROR,
+                        translation_key=REPAIR_ISSUE_ID_PERMANENT_ERROR,
+                        translation_placeholders={
+                            "ora_code": f"ORA-{ora_code:05d}",
+                        },
+                    )
+                    await asyncio.sleep(CIRCUIT_BREAKER_DELAYS_SECONDS[-1])
+                else:
+                    self._stats["retry_attempts"] += 1
+                    self._schedule_save_stats()
+                    delay_idx = min(
+                        self._consecutive_failures - 1,
+                        len(CIRCUIT_BREAKER_DELAYS_SECONDS) - 1,
+                    )
+                    delay = CIRCUIT_BREAKER_DELAYS_SECONDS[delay_idx]
+                    _LOGGER.warning(
+                        "Oracle write failed%s; discarded %s state change(s). "
+                        "Backing off for %s seconds",
+                        _safe_oracle_code(error),
+                        len(batch),
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                continue
 
+            if self._consecutive_failures > 0 or self._permanent_error:
+                self._consecutive_failures = 0
+                self._permanent_error = False
+                ir.async_delete_issue(
+                    self.hass, DOMAIN, REPAIR_ISSUE_ID_PERMANENT_ERROR
+                )
+
+            self._record_batch_result(result)
             for _record in batch:
                 self._queue.task_done()
-            self._inflight_count = 0
+            self._active_batch = []
